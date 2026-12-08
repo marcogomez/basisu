@@ -53,21 +53,15 @@ pub struct Ktx2Transcoder<'a> {
 /// Inflate a Zstandard-supercompressed KTX2 level to exactly `want` bytes
 /// (the level's `uncompressed_byte_length`). `None` if the stream is malformed
 /// or does not produce exactly `want` bytes; a size mismatch means a corrupt
-/// level. Decoding is pure Rust (`ruzstd`).
+/// level. Decoding is pure Rust (`ruzstd`). `want` comes from the file, so the
+/// buffer grows with the bytes actually decoded rather than being sized from
+/// it up front (see `zstd_decode`).
 #[cfg(feature = "zstd")]
 fn zstd_inflate(comp: &[u8], want: usize) -> Option<Vec<u8>> {
-    use ruzstd::io::Read;
-    let mut dec = ruzstd::decoding::StreamingDecoder::new(comp).ok()?;
-    let mut out = vec![0u8; want];
-    // Require an exact fill: read_exact errors if the stream yields fewer bytes.
-    dec.read_exact(&mut out).ok()?;
-    // Reject trailing data beyond `want`: a single extra byte means a
-    // malformed or oversized stream.
-    let mut extra = [0u8; 1];
-    if dec.read(&mut extra).ok()? != 0 {
-        return None;
-    }
-    Some(out)
+    // Decoding stops with `None` past `want` bytes (trailing data means a
+    // malformed or oversized stream); fewer than `want` is a short level.
+    let out = crate::zstd_decode::decode_capped(comp, want)?;
+    (out.len() == want).then_some(out)
 }
 
 /// Without the `zstd` feature, zstd-supercompressed levels are unsupported.
