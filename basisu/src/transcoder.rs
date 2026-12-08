@@ -70,6 +70,14 @@ fn zstd_inflate(_comp: &[u8], _want: usize) -> Option<Vec<u8>> {
     None
 }
 
+/// Images in the file (levels x layers x faces), computed without overflow:
+/// all three counts come from the header. `None` if the product does not fit.
+fn image_count(header: &Ktx2Header) -> Option<usize> {
+    (header.level_count.max(1) as usize)
+        .checked_mul(header.layer_count.max(1) as usize)?
+        .checked_mul(header.face_count.max(1) as usize)
+}
+
 /// Read a little-endian u16 at byte offset `o`. The KTX2 supercompression
 /// global data stores all integers little-endian.
 fn rd16(d: &[u8], o: usize) -> u32 {
@@ -104,12 +112,13 @@ impl<'a> Ktx2Transcoder<'a> {
                 (1, _) => 8,
                 _ => return None,
             };
-            let image_count = (header.level_count.max(1)
-                * header.layer_count.max(1)
-                * header.face_count.max(1)) as usize;
-            let sgd = header.sgd_byte_offset as usize;
-            if header.sgd_byte_length as usize != image_count * desc_size
-                || sgd + image_count * desc_size > data.len()
+            let image_count = image_count(&header)?;
+            let descs_len = image_count.checked_mul(desc_size)?;
+            let sgd = usize::try_from(header.sgd_byte_offset).ok()?;
+            if header.sgd_byte_length != descs_len as u64
+                || sgd
+                    .checked_add(descs_len)
+                    .is_none_or(|end| end > data.len())
             {
                 return None;
             }
@@ -128,8 +137,11 @@ impl<'a> Ktx2Transcoder<'a> {
             // BasisLZ global data header (20 bytes): endpoint/selector counts
             // (u16 each), the endpoint/selector/table byte lengths (u32 each),
             // and an extendedByteLength u32 this decoder never needs.
-            let sgd = header.sgd_byte_offset as usize;
-            if sgd + 20 > data.len() {
+            // Every offset below is built from file values, so each sum is
+            // checked: a wrapped sum would pass the bounds test and then index
+            // out of range.
+            let sgd = usize::try_from(header.sgd_byte_offset).ok()?;
+            if sgd.checked_add(20)? > data.len() {
                 return None;
             }
             let num_e = rd16(data, sgd);
@@ -138,11 +150,9 @@ impl<'a> Ktx2Transcoder<'a> {
             let s_len = rd32(data, sgd + 8) as usize;
             let t_len = rd32(data, sgd + 12) as usize;
 
-            let num_levels = header.level_count.max(1) as usize;
-            let image_count =
-                num_levels * header.layer_count.max(1) as usize * header.face_count.max(1) as usize;
+            let image_count = image_count(&header)?;
 
-            let descs_end = sgd + 20 + 20 * image_count;
+            let descs_end = image_count.checked_mul(20)?.checked_add(sgd + 20)?;
             if descs_end > data.len() {
                 return None;
             }
@@ -160,9 +170,9 @@ impl<'a> Ktx2Transcoder<'a> {
             // The payloads follow the image descs in a fixed order: endpoint
             // codebook, selector codebook, Huffman tables.
             let e_ofs = descs_end;
-            let s_ofs = e_ofs + e_len;
-            let t_ofs = s_ofs + s_len;
-            if t_ofs + t_len > data.len() {
+            let s_ofs = e_ofs.checked_add(e_len)?;
+            let t_ofs = s_ofs.checked_add(s_len)?;
+            if t_ofs.checked_add(t_len)? > data.len() {
                 return None;
             }
             let mut t = Etc1sTranscoder::new();
@@ -214,6 +224,51 @@ impl<'a> Ktx2Transcoder<'a> {
         let lh = (self.header.height >> level).max(1);
         let (bw, bh) = self.header.format.block_dims();
         (lw.div_ceil(bw), lh.div_ceil(bh))
+    }
+
+    /// Whether the level's data can hold image `(level, layer, face)` at the
+    /// size its header-derived dimensions imply. Only raw-block sources
+    /// (UASTC LDR/HDR 4x4, raw ASTC) store a fixed 16 bytes per block, so
+    /// only they can be checked; every other source returns `true`.
+    ///
+    /// This is the same bound `transcode_raw_level` enforces when it slices
+    /// the image out of the level, evaluated before the caller sizes an
+    /// output buffer from the dimensions: a file whose header claims an image
+    /// its data cannot cover fails without allocating for it.
+    pub fn raw_image_in_bounds(&self, level: u32, layer: u32, face: u32) -> bool {
+        if !matches!(
+            self.header.format,
+            BasisFormat::Uastc
+                | BasisFormat::UastcHdr4x4
+                | BasisFormat::AstcLdr(_)
+                | BasisFormat::AstcHdr6x6
+        ) {
+            return true;
+        }
+        let Some(l) = self.header.levels.get(level as usize) else {
+            return false;
+        };
+        // The level's stored bytes must lie inside the file.
+        let in_file = l
+            .byte_offset
+            .checked_add(l.byte_length)
+            .is_some_and(|end| end <= self.data.len() as u64);
+        if !in_file {
+            return false;
+        }
+        // Bytes the level holds once any supercompression is undone. Unknown
+        // schemes are left for the transcode to reject.
+        let level_len = match self.header.supercompression {
+            0 => l.byte_length,
+            2 => l.uncompressed_byte_length,
+            _ => return true,
+        };
+        let (bx, by) = self.level_blocks(level);
+        let face_count = u64::from(self.header.face_count.max(1));
+        let image_len = u64::from(bx) * u64::from(by) * 16;
+        (u64::from(layer) * face_count + u64::from(face) + 1)
+            .checked_mul(image_len)
+            .is_some_and(|end| end <= level_len)
     }
 
     /// ETC1S RGB (+ optional alpha) slice bytes for image (level, layer, face).

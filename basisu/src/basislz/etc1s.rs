@@ -622,7 +622,7 @@ impl Etc1sTranscoder {
         out: &mut [u8],
     ) -> Option<()> {
         let indices = self.decode_slice_indices(slice_data, num_blocks_x, num_blocks_y, video)?;
-        if out.len() != (width * height * 4) as usize {
+        if out.len() != width as usize * height as usize * 4 {
             return None;
         }
         out.fill(0);
@@ -718,7 +718,7 @@ impl Etc1sTranscoder {
         out: &mut [u8],
     ) -> Option<()> {
         let indices = self.decode_slice_indices(slice_data, num_blocks_x, num_blocks_y, video)?;
-        if out.len() != (width * height * 2) as usize {
+        if out.len() != width as usize * height as usize * 2 {
             return None;
         }
         out.fill(0);
@@ -772,7 +772,7 @@ impl Etc1sTranscoder {
         out: &mut [u8],
     ) -> Option<()> {
         let indices = self.decode_slice_indices(slice_data, num_blocks_x, num_blocks_y, video)?;
-        if out.len() != (width * height * 2) as usize {
+        if out.len() != width as usize * height as usize * 2 {
             return None;
         }
         out.fill(0);
@@ -827,7 +827,7 @@ impl Etc1sTranscoder {
             Some((c, a)) => (Some(c), Some(a)),
             None => (None, None),
         };
-        if out.len() != (width * height * 2) as usize {
+        if out.len() != width as usize * height as usize * 2 {
             return None;
         }
         out.fill(0);

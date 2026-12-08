@@ -152,8 +152,13 @@ impl HuffmanDecodingTable {
                     return false;
                 }
                 let idx = idx as usize;
+                // Grow to cover the node's whole slot pair (the odd slot is
+                // `idx | 1`), not just the slot written: the decoder may take
+                // the other branch, which must read an empty slot rather than
+                // past the end. (Here and below: a table with one long code
+                // otherwise leaves the sibling slot missing.)
                 if idx >= self.tree.len() {
-                    self.tree.resize(idx + 1, 0);
+                    self.tree.resize((idx | 1) + 1, 0);
                 }
                 if self.tree[idx] == 0 {
                     self.tree[idx] = tree_next as i16;
@@ -178,7 +183,7 @@ impl HuffmanDecodingTable {
             }
             let idx = idx as usize;
             if idx >= self.tree.len() {
-                self.tree.resize(idx + 1, 0);
+                self.tree.resize((idx | 1) + 1, 0);
             }
             if self.tree[idx] != 0 {
                 return false;
