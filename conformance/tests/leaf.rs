@@ -876,9 +876,7 @@ fn uastc_corpus_blocks() -> Vec<[u8; 16]> {
         assert_eq!(h.supercompression, 0, "smoke UASTC files are ss=0");
         for l in &h.levels {
             let lvl = &data[l.byte_offset as usize..(l.byte_offset + l.byte_length) as usize];
-            for chunk in lvl.chunks_exact(16) {
-                blocks.push(chunk.try_into().unwrap());
-            }
+            blocks.extend_from_slice(lvl.as_chunks::<16>().0);
         }
     }
     assert!(blocks.len() >= 1000, "expected a real UASTC corpus");
@@ -1108,10 +1106,7 @@ fn astc_generic_decode_matches_oracle() {
         let Ok(astc) = tex.transcode(0, target, DecodeFlags::NONE) else {
             continue;
         };
-        pool.extend(
-            astc.chunks_exact(16)
-                .map(|c| <[u8; 16]>::try_from(c).unwrap()),
-        );
+        pool.extend_from_slice(astc.as_chunks::<16>().0);
     }
     assert!(pool.len() > 500, "expected real ASTC blocks from smoke");
     // Thin the pool deterministically to keep 14 footprints x 4 modes fast.
@@ -1150,8 +1145,8 @@ fn astc_generic_decode_matches_oracle() {
             continue;
         };
         corpus_files_used += 1;
-        for blk in raw.chunks_exact(16).take(64) {
-            check_astc_decode("corpus", blk.try_into().unwrap(), bw, bh);
+        for blk in raw.as_chunks::<16>().0.iter().take(64) {
+            check_astc_decode("corpus", blk, bw, bh);
         }
     }
 
@@ -1338,8 +1333,10 @@ fn bc6h_fast_encode_matches_oracle() {
                 .transcode(0, TargetFormat::RgbHalf, DecodeFlags::NONE)
                 .unwrap();
             let halves: Vec<u16> = out
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
                 .collect();
             for by in 0..(h as usize / 4).min(24) {
                 for bx in 0..(w as usize / 4).min(24) {
@@ -1778,8 +1775,10 @@ fn xuastc_decompress_matches_oracle() {
                 assert_eq!(wb.len(), gb.len(), "{ctx}: block counts differ");
                 if wb != gb {
                     let bad = wb
-                        .chunks_exact(16)
-                        .zip(gb.chunks_exact(16))
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .zip(gb.as_chunks::<16>().0)
                         .position(|(a, b)| a != b)
                         .unwrap();
                     panic!(
