@@ -347,3 +347,203 @@ fn byte_flipping_a_real_file_never_panics() {
         data[i] = orig;
     }
 }
+
+/// `data` (a KTX2 file) with its level-0 width and height replaced.
+fn ktx2_with_dims(data: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut d = data.to_vec();
+    d[20..24].copy_from_slice(&width.to_le_bytes());
+    d[24..28].copy_from_slice(&height.to_le_bytes());
+    d
+}
+
+/// Every target `t` can transcode to.
+fn supported_targets(t: &Transcoder) -> Vec<TargetFormat> {
+    (0..64)
+        .filter_map(TargetFormat::from_i32)
+        .filter(|&f| t.supports(f))
+        .collect()
+}
+
+/// A raw-block KTX2 whose header claims a far larger image than its data
+/// holds fails with `Truncated` before an output buffer is sized from the
+/// claim (from about 1 GB up to several GB here), from every entry point and
+/// for every target.
+#[test]
+fn raw_ktx2_claiming_huge_dimensions_fails_before_allocating() {
+    #[cfg(feature = "zstd")]
+    let sources = [UASTC, ZSTD_KTX2];
+    #[cfg(not(feature = "zstd"))]
+    let sources = [UASTC];
+    for src in sources {
+        let data = ktx2_with_dims(src, 46_000, 46_000);
+        let t = Transcoder::new(&data).expect("the header is still well-formed");
+        for target in supported_targets(&t) {
+            let size = t.output_size(0, target).expect("the size is representable");
+            assert!(size >= 500_000_000, "{target:?}: {size}");
+            assert_eq!(
+                t.transcode(0, target, DecodeFlags::NONE),
+                Err(Error::Truncated),
+                "{target:?}"
+            );
+            assert_eq!(
+                t.transcode_image(0, 0, 0, target, DecodeFlags::NONE),
+                Err(Error::Truncated),
+                "{target:?}"
+            );
+        }
+    }
+}
+
+/// Dimensions beyond 2^32 texels are `ImageTooLarge` from the size query and
+/// every entry point, instead of overflowing 32-bit size arithmetic.
+#[test]
+fn dimensions_beyond_32bit_texels_are_too_large() {
+    for src in [ETC1S, UASTC] {
+        for (w, h) in [
+            (u32::MAX, u32::MAX),
+            (65_536, 65_536),
+            (70_000, 70_000),
+            (u32::MAX, 1),
+        ] {
+            let data = ktx2_with_dims(src, w, h);
+            // Opening may reject the header; it must not panic.
+            let Ok(t) = Transcoder::new(&data) else {
+                continue;
+            };
+            for target in supported_targets(&t) {
+                let ctx = format!("{w}x{h} {target:?}");
+                assert_eq!(t.output_size(0, target), Err(Error::ImageTooLarge), "{ctx}");
+                assert_eq!(
+                    t.transcode(0, target, DecodeFlags::NONE),
+                    Err(Error::ImageTooLarge),
+                    "{ctx}"
+                );
+                let mut buf = [0u8; 64];
+                assert_eq!(
+                    t.transcode_into(0, target, DecodeFlags::NONE, &mut buf),
+                    Err(Error::ImageTooLarge),
+                    "{ctx}"
+                );
+            }
+        }
+    }
+}
+
+// Regression cases from issue #2 (fuzzed KTX2 headers and tables). Each one
+// patches a committed fixture and must produce an error or a normal result,
+// never a panic.
+
+fn put32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn get32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+fn get64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// Open `data` and, if that succeeds, transcode level 0 to RGBA32. Either
+/// outcome is fine; reaching the end without panicking is the test.
+fn open_and_transcode(data: &[u8]) {
+    if let Ok(t) = Transcoder::new(data) {
+        let _ = t.transcode(0, TargetFormat::Rgba32, DecodeFlags::NONE);
+    }
+}
+
+/// Issue #2 case 1: an `sgdByteOffset` near `u64::MAX` used to wrap the
+/// `offset + 20` bounds check and index out of range. Now rejected at open.
+#[test]
+fn sgd_offset_near_u64_max_is_rejected() {
+    let mut b = ETC1S.to_vec();
+    put64(&mut b, 64, u64::MAX - 7);
+    assert!(Transcoder::new(&b).is_err());
+}
+
+/// Issue #2 case 2: a key/value entry whose alignment padding runs past
+/// `kvdByteLength` at the end of the file used to underflow the scan. The
+/// malformed entry is now skipped.
+#[test]
+fn kvd_padding_past_end_is_skipped() {
+    let mut b = ETC1S.to_vec();
+    while !b.len().is_multiple_of(4) {
+        b.push(0);
+    }
+    let start = b.len() as u32;
+    // keyAndValueByteLength 2, key "k\0", one padding byte.
+    b.extend_from_slice(&[2, 0, 0, 0, b'k', 0, 0]);
+    put32(&mut b, 56, start);
+    put32(&mut b, 60, 7);
+    open_and_transcode(&b);
+}
+
+/// LSB-first bit writer, the order BasisLZ reads bits in.
+#[derive(Default)]
+struct Bits {
+    bytes: Vec<u8>,
+    n: usize,
+}
+impl Bits {
+    fn put(&mut self, v: u32, bits: usize) {
+        for i in 0..bits {
+            if self.n.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            *self.bytes.last_mut().unwrap() |= ((v >> i) as u8 & 1) << (self.n % 8);
+            self.n += 1;
+        }
+    }
+}
+
+/// Issue #2 case 5: an ETC1S Huffman table whose only used symbol has a
+/// 12..16-bit code built an overflow tree missing the sibling slot, and a
+/// stream taking the other branch read past its end. Lengths 11 (which
+/// happened to stay in bounds) through 16 must all decode without panicking.
+#[test]
+fn huffman_single_long_code_never_reads_past_tree() {
+    for length in 11u32..=16 {
+        let mut b = ETC1S.to_vec();
+        let sgd = get64(&b, 64) as usize;
+        let levels = get32(&b, 40).max(1) as usize;
+        let images = levels * get32(&b, 32).max(1) as usize * get32(&b, 36).max(1) as usize;
+        let e_len = get32(&b, sgd + 4) as usize;
+        let s_len = get32(&b, sgd + 8) as usize;
+        let t_len = get32(&b, sgd + 12) as usize;
+        let tables = sgd + 20 + 20 * images + e_len + s_len;
+        // The order the code-length code sizes are sent in.
+        let order = [
+            17u32, 18, 19, 20, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15, 16,
+        ];
+        let one_symbol = |w: &mut Bits, len: u32| {
+            let pos = order.iter().position(|&s| s == len).unwrap();
+            w.put(1, 14); // total_used_syms
+            w.put(pos as u32 + 1, 5); // num_codelength_codes
+            for i in 0..=pos {
+                w.put((i == pos) as u32, 3); // one 1-bit code, for `len`
+            }
+            w.put(0, 1); // the symbol's code-length code
+        };
+        let mut w = Bits::default();
+        one_symbol(&mut w, length);
+        for _ in 0..3 {
+            one_symbol(&mut w, 1);
+        }
+        w.put(1, 13); // selector history buffer size
+        assert!(w.bytes.len() <= t_len);
+        b[tables..tables + w.bytes.len()].copy_from_slice(&w.bytes);
+        // Each slice starts with bits that follow the code's path through the
+        // overflow tree, then branch off at its last bit.
+        for i in 0..levels {
+            let ofs = get64(&b, 80 + 24 * i) as usize;
+            let len = get64(&b, 88 + 24 * i) as usize;
+            b[ofs..ofs + len].fill(0);
+            if len >= 2 {
+                b[ofs + 1] = 1 << (length - 1 - 8);
+            }
+        }
+        open_and_transcode(&b);
+    }
+}

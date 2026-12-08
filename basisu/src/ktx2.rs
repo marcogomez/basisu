@@ -52,6 +52,18 @@ const KTX2_FORMAT_ASTC_LDR_LAST: u32 = 184;
 /// decoder for terabytes.
 const MAX_LEVEL_UNCOMPRESSED_BYTES: u64 = 2048 * 1024 * 1024;
 
+/// Size of the fixed KTX2 header; level data and supercompression global
+/// data must start at or after it.
+const KTX2_HEADER_SIZE: u64 = 80;
+
+/// Whether `len` bytes at `offset` lie inside `data`, without the sum
+/// wrapping (both values come straight from the file).
+fn in_file(data: &[u8], offset: u64, len: u64) -> bool {
+    offset
+        .checked_add(len)
+        .is_some_and(|end| end <= data.len() as u64)
+}
+
 /// Block size for an ASTC LDR *UNORM* vkFormat (the sRGB twin is `vk - 1`).
 /// Vulkan's declaration order differs from `basis_tex_format` order: 8x8 sits
 /// at 171/172, before 10x5, so this cannot be a simple index into
@@ -282,6 +294,12 @@ impl Ktx2Header {
             if l.uncompressed_byte_length >= MAX_LEVEL_UNCOMPRESSED_BYTES {
                 return None;
             }
+            // The level's data must start past the header and end inside the
+            // file, as `ktx2_transcoder::init` checks; checked, so a huge
+            // offset cannot wrap the sum.
+            if l.byte_offset < KTX2_HEADER_SIZE || !in_file(data, l.byte_offset, l.byte_length) {
+                return None;
+            }
             // Per-level `uncompressedByteLength` sanity: Zstandard levels must
             // record a nonzero uncompressed size; the BasisLZ and intermediate
             // schemes must record zero (their payloads are not per-level
@@ -298,13 +316,28 @@ impl Ktx2Header {
             levels.push(l);
         }
 
+        // Supercompression global data (BasisLZ codebooks, or the per-image
+        // descs of the intermediate schemes) must likewise start past the
+        // header and end inside the file, as `ktx2_transcoder::init` checks.
+        if matches!(
+            supercompression,
+            1 | KTX2_SS_UASTC_HDR_6X6I | KTX2_SS_XUASTC_LDR
+        ) && (sgd_byte_offset < KTX2_HEADER_SIZE
+            || !in_file(data, sgd_byte_offset, sgd_byte_length))
+        {
+            return None;
+        }
+
         // Data Format Descriptor: color model + transfer function at word 3,
         // texel block dimensions at word 4, sample 0 at word 7. Only the two
         // DFD sizes the encoder writes are accepted.
         if dfd_byte_length != 44 && dfd_byte_length != 60 {
             return None;
         }
-        if dfd_byte_offset + 32 > data.len() {
+        if dfd_byte_offset
+            .checked_add(32)
+            .is_none_or(|end| end > data.len())
+        {
             return None;
         }
         let dfd_bits = rd32(data, dfd_byte_offset + 12);
@@ -435,13 +468,15 @@ fn has_kvd_key(data: &[u8], kvd_offset: u32, kvd_length: u32, key: &[u8]) -> boo
     if kvd_length == 0 {
         return false;
     }
-    let start = kvd_offset as usize;
-    let end = start + kvd_length as usize;
-    if end > data.len() {
+    if !in_file(data, u64::from(kvd_offset), u64::from(kvd_length)) {
         return false;
     }
+    let start = kvd_offset as usize;
+    let end = start + kvd_length as usize;
     let mut p = start;
-    while end - p > 4 {
+    // Saturating: an entry's alignment padding can carry `p` past `end` when
+    // the last entry is malformed, which simply ends the scan.
+    while end.saturating_sub(p) > 4 {
         let l = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
         p += 4;
         if l < 2 || end - p < l {

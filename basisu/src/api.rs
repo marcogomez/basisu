@@ -478,6 +478,12 @@ pub enum Error {
     OutputTooSmall { needed: usize },
     /// A Zstandard-supercompressed level requires the `zstd` feature.
     ZstdRequired,
+    /// The image is too large to transcode: more than 2^32 texels (block
+    /// padding included), the limit of the codecs' 32-bit pixel arithmetic,
+    /// or an output larger than this platform can address.
+    ImageTooLarge,
+    /// The `needed`-byte output buffer could not be allocated.
+    OutOfMemory { needed: usize },
 }
 
 /// The parsed container behind a [`Transcoder`]: either of Basis Universal's
@@ -704,8 +710,19 @@ impl<'a> Transcoder<'a> {
     }
 
     /// Bytes a transcode of a `width x height` image to `target` produces.
-    fn size_for_dims(width: u32, height: u32, target: TargetFormat) -> usize {
-        if target.is_block_based() {
+    ///
+    /// The dimensions come from the file, so the arithmetic is checked:
+    /// [`Error::ImageTooLarge`] if the image exceeds 2^32 texels once padded
+    /// to whole blocks (at most 12 texels per axis), where the codecs' 32-bit
+    /// pixel arithmetic (shared with the reference transcoder) would wrap, or
+    /// if the byte count does not fit this platform's address space.
+    fn size_for_dims(width: u32, height: u32, target: TargetFormat) -> Result<usize, Error> {
+        let (w, h) = (u64::from(width), u64::from(height));
+        // Saturating: (u32::MAX + 11)^2 does not fit in a u64 either.
+        if (w + 11).saturating_mul(h + 11) > u64::from(u32::MAX) {
+            return Err(Error::ImageTooLarge);
+        }
+        let units = if target.is_block_based() {
             // FXT1 has an 8x4 block, but its output buffer is sized by the 4x4
             // `total_blocks` count. The FXT1 data occupies the front
             // (ceil(w/8)*ceil(h/4) blocks) and the rest is zero padding. Every
@@ -716,16 +733,62 @@ impl<'a> Transcoder<'a> {
             } else {
                 target.block_dims()
             };
-            (width.div_ceil(bw) * height.div_ceil(bh)) as usize * target.bytes_per_block_or_pixel()
+            w.div_ceil(u64::from(bw)) * h.div_ceil(u64::from(bh))
         } else {
-            (width * height) as usize * target.bytes_per_block_or_pixel()
+            w * h
+        };
+        let bytes = units * target.bytes_per_block_or_pixel() as u64;
+        usize::try_from(bytes)
+            .ok()
+            .filter(|&b| b <= isize::MAX as usize)
+            .ok_or(Error::ImageTooLarge)
+    }
+
+    /// A zeroed `len`-byte output buffer. Unlike `vec![0; len]`, which aborts
+    /// the process when the allocation fails, a failure here is
+    /// [`Error::OutOfMemory`]: `len` comes from dimensions in the file, so an
+    /// oversized request is input-controlled. The memory comes from
+    /// `alloc_zeroed`, like `vec![0; len]`, so on most platforms untouched
+    /// pages cost nothing until the transcode writes them.
+    fn zeroed_output(len: usize) -> Result<Vec<u8>, Error> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let layout = core::alloc::Layout::array::<u8>(len)
+            .map_err(|_| Error::OutOfMemory { needed: len })?;
+        // SAFETY: `layout` has a nonzero size (`len > 0`).
+        let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(Error::OutOfMemory { needed: len });
+        }
+        // SAFETY: `ptr` was just allocated by the global allocator with the
+        // layout of `[u8; len]`, which is exactly what a `Vec<u8>` with
+        // capacity `len` owns; all `len` bytes are initialized (zeroed).
+        Ok(unsafe { Vec::from_raw_parts(ptr, len, len) })
+    }
+
+    /// For KTX2 raw-block sources, fail before any output is allocated when
+    /// the level's data cannot hold the image its header dimensions describe
+    /// (the transcode would reject it anyway, after allocating).
+    fn check_source_covers(&self, level: u32, layer: u32, face: u32) -> Result<(), Error> {
+        match &self.inner {
+            Container::Ktx2(k) if !k.raw_image_in_bounds(level, layer, face) => {
+                Err(Error::Truncated)
+            }
+            _ => Ok(()),
         }
     }
 
     /// Bytes a successful `transcode(level, target, _)` will produce.
+    ///
+    /// The size follows from the dimensions recorded in the file. When the
+    /// input is untrusted, compare it against your own limit before calling
+    /// [`Self::transcode`], or transcode into a buffer you size yourself with
+    /// [`Self::transcode_into`]: a tiny, valid file can legitimately describe
+    /// a very large image.
     pub fn output_size(&self, level: u32, target: TargetFormat) -> Result<usize, Error> {
         let info = self.image_level_info(level)?;
-        Ok(Self::size_for_dims(info.width, info.height, target))
+        Self::size_for_dims(info.width, info.height, target)
     }
 
     /// Output size for a specific image: KTX2 images of a level all share the
@@ -743,7 +806,7 @@ impl<'a> Transcoder<'a> {
                 let (width, height, _, _) = b
                     .image_level_info(layer, level)
                     .ok_or(Error::InvalidImageOrLevel)?;
-                Ok(Self::size_for_dims(width, height, target))
+                Self::size_for_dims(width, height, target)
             }
         }
     }
@@ -771,7 +834,9 @@ impl<'a> Transcoder<'a> {
                 target,
             });
         }
-        let mut out = alloc::vec![0u8; self.output_size(level, target)?];
+        let len = self.output_size(level, target)?;
+        self.check_source_covers(level, 0, 0)?;
+        let mut out = Self::zeroed_output(len)?;
         match &self.inner {
             Container::Ktx2(k) => {
                 k.transcode_image_level_flags(level, target.as_i32(), flags.bits(), &mut out)
@@ -815,7 +880,9 @@ impl<'a> Transcoder<'a> {
                 target,
             });
         }
-        let mut out = alloc::vec![0u8; self.image_output_size(level, layer, target)?];
+        let len = self.image_output_size(level, layer, target)?;
+        self.check_source_covers(level, layer, face)?;
+        let mut out = Self::zeroed_output(len)?;
         match &self.inner {
             Container::Ktx2(k) => {
                 k.transcode_image(level, layer, face, target.as_i32(), flags.bits(), &mut out)
@@ -863,7 +930,9 @@ impl<'a> Transcoder<'a> {
                 target,
             });
         }
-        let mut out = alloc::vec![0u8; self.image_output_size(level, frame, target)?];
+        let len = self.image_output_size(level, frame, target)?;
+        self.check_source_covers(level, frame, 0)?;
+        let mut out = Self::zeroed_output(len)?;
         match &self.inner {
             Container::Ktx2(k) => k.transcode_image_video(
                 level,
@@ -916,6 +985,9 @@ impl<'a> Transcoder<'a> {
                 target,
             });
         }
+        // Same early data check as the allocating entry points, so the same
+        // file reports the same error whichever entry point is used.
+        self.check_source_covers(level, 0, 0)?;
         let dst = &mut out[..needed];
         // The converters reproduce the allocating path's zeroed-buffer
         // semantics themselves (they zero-fill `dst` before writing), so a
