@@ -46,6 +46,12 @@ const KTX2_KHR_DF_TRANSFER_SRGB: u32 = 2;
 const KTX2_FORMAT_ASTC_LDR_FIRST: u32 = 157;
 const KTX2_FORMAT_ASTC_LDR_LAST: u32 = 184;
 
+/// Upper bound (exclusive) on a level's `uncompressedByteLength`: 2 GiB, the
+/// same limit `ktx2_transcoder::init` uses (`MAX_SANE_LEVEL_UNCOMP_SIZE`).
+/// The field is attacker-controlled, so without a cap a tiny file could ask the
+/// decoder for terabytes.
+const MAX_LEVEL_UNCOMPRESSED_BYTES: u64 = 2048 * 1024 * 1024;
+
 /// Block size for an ASTC LDR *UNORM* vkFormat (the sRGB twin is `vk - 1`).
 /// Vulkan's declaration order differs from `basis_tex_format` order: 8x8 sits
 /// at 171/172, before 10x5, so this cannot be a simple index into
@@ -270,6 +276,12 @@ impl Ktx2Header {
                 byte_length: rd64(data, o + 8),
                 uncompressed_byte_length: rd64(data, o + 16),
             };
+            // Reject an implausibly large uncompressed size for every scheme,
+            // as the reference transcoder does, before anything sizes a buffer
+            // from it.
+            if l.uncompressed_byte_length >= MAX_LEVEL_UNCOMPRESSED_BYTES {
+                return None;
+            }
             // Per-level `uncompressedByteLength` sanity: Zstandard levels must
             // record a nonzero uncompressed size; the BasisLZ and intermediate
             // schemes must record zero (their payloads are not per-level

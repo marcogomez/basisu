@@ -93,7 +93,6 @@ pub struct XuastcInfo {
 /// input decodes to empty output.
 #[cfg(feature = "zstd")]
 fn zstd_channel(comp: &[u8]) -> Option<Vec<u8>> {
-    use ruzstd::io::Read;
     if comp.is_empty() {
         return Some(Vec::new());
     }
@@ -141,27 +140,10 @@ fn zstd_channel(comp: &[u8]) -> Option<Vec<u8>> {
     let want = want as usize;
 
     // The frame may legitimately decode to fewer bytes than its declared
-    // content size, so the output is truncated to what actually decoded;
-    // decoding more than the declared size is an error.
-    let mut dec = ruzstd::StreamingDecoder::new(comp).ok()?;
-    let mut out = vec![0u8; want];
-    let mut total = 0usize;
-    loop {
-        if total == want {
-            let mut extra = [0u8; 1];
-            if dec.read(&mut extra).ok()? != 0 {
-                return None; // dstSize_tooSmall
-            }
-            break;
-        }
-        match dec.read(&mut out[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(_) => return None,
-        }
-    }
-    out.truncate(total);
-    Some(out)
+    // content size, so the output is what actually decoded; decoding more than
+    // the declared size is an error. The declared size only caps the output:
+    // memory grows with the bytes actually decoded (see `zstd_decode`).
+    crate::zstd_decode::decode_capped(comp, want)
 }
 
 /// Stub used when the `zstd` feature is off: no channel can be decoded.

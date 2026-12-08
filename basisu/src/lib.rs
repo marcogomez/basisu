@@ -28,6 +28,8 @@ mod mathf;
 #[doc(hidden)]
 pub mod once;
 mod support;
+#[cfg(feature = "zstd")]
+mod zstd_decode;
 pub use api::{
     AstcBlock, DecodeFlags, Error, GlobalCodebook, ImageLevelInfo, SourceFormat, Supercompression,
     TargetFormat, Transcoder, VideoState,

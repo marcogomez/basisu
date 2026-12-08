@@ -166,9 +166,47 @@ fn truncated_input_never_panics() {
 fn valid_magic_with_garbage_body_never_panics() {
     for tail_len in [0usize, 16, 80, 200, 1024] {
         let mut data = KTX2_MAGIC.to_vec();
-        data.extend(std::iter::repeat(0xCD).take(tail_len));
+        data.extend(std::iter::repeat_n(0xCD, tail_len));
         let _ = Transcoder::new(&data);
     }
+}
+
+/// A small zstd-supercompressed KTX2 (raw ASTC HDR 6x6, one level).
+#[cfg(feature = "zstd")]
+const ZSTD_KTX2: &[u8] = include_bytes!("../../corpus/smoke/astc_hdr_6x6_zstd.ktx2");
+
+/// `ZSTD_KTX2` with level 0's `uncompressedByteLength` (level index entry 0,
+/// bytes 96..104) replaced by `len`.
+#[cfg(feature = "zstd")]
+fn zstd_ktx2_with_level_len(len: u64) -> Vec<u8> {
+    let mut d = ZSTD_KTX2.to_vec();
+    d[96..104].copy_from_slice(&len.to_le_bytes());
+    d
+}
+
+/// A level claiming a huge uncompressed size (here 1 TiB) is rejected when the
+/// file is opened, as the reference transcoder does for anything >= 2 GiB.
+/// This used to reach `vec![0; len]` and abort the process.
+#[cfg(feature = "zstd")]
+#[test]
+fn oversized_zstd_level_length_is_rejected_at_open() {
+    assert!(Transcoder::new(&zstd_ktx2_with_level_len(1 << 40)).is_err());
+    assert!(Transcoder::new(&zstd_ktx2_with_level_len(2048 << 20)).is_err());
+}
+
+/// A level that claims just under the 2 GiB cap but holds only a few hundred
+/// compressed bytes opens, then fails to transcode with an error. Its memory
+/// follows the bytes actually decoded, not the claimed size.
+#[cfg(feature = "zstd")]
+#[test]
+fn inflated_zstd_level_length_errors_without_allocating_it() {
+    let data = zstd_ktx2_with_level_len((2048 << 20) - 1);
+    let t = Transcoder::new(&data).expect("under the cap, the header is valid");
+    let target = (0..64)
+        .filter_map(TargetFormat::from_i32)
+        .find(|&f| t.supports(f))
+        .expect("some supported target");
+    assert!(t.transcode(0, target, DecodeFlags::from_bits(0)).is_err());
 }
 
 /// Both Basis Universal containers open through the same `Transcoder::new`,
