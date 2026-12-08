@@ -1,4 +1,7 @@
 /target
+# vcpkg manifest-mode install of the oracle's zstd on Windows (built locally
+# from conformance/vcpkg.json; see the README).
+/conformance/vcpkg_installed
 # Python bytecode from the tools/ codegen scripts.
 __pycache__/
 *.pyc

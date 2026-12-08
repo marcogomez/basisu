@@ -236,7 +236,7 @@ cargo xtask bake-goldens  # re-bake goldens/manifest.tsv from the oracle (after 
 
 Start with `cargo xtask doctor`: it reports every capability the gates use
 (C++ compiler, system zstd, corpus, QEMU, wasm tooling) with the install
-command for anything missing, on Linux and macOS alike. `cargo xtask all`
+command for anything missing, on Linux, macOS and Windows alike. `cargo xtask all`
 deliberately fails, rather than skips, when tooling is missing, so a green
 `all` means the same thing on every machine.
 
@@ -268,10 +268,27 @@ Two environment notes, both surfaced by `doctor`:
 
 - The oracle decodes Zstandard-supercompressed files only when a system zstd
   is found at build time (Debian/Ubuntu `libzstd-dev`, Fedora `libzstd-devel`,
-  macOS `brew install zstd`, or `ZSTD_INCLUDE_DIR`/`ZSTD_LIB_DIR`). Without
-  it, the build prints a warning and the conformance run counts those files
-  as `zstd-no-oracle` skips; the committed goldens still gate them in pure
-  Rust.
+  macOS `brew install zstd`, Windows via vcpkg as below, or
+  `ZSTD_INCLUDE_DIR`/`ZSTD_LIB_DIR`). Without it, the build prints a warning
+  and the conformance run counts those files as `zstd-no-oracle` skips; the
+  committed goldens still gate them in pure Rust.
+
+  On Windows, zstd comes from vcpkg, which ships with Visual Studio 2022 and
+  later (open a Developer PowerShell, or use a standalone vcpkg).
+  `conformance/vcpkg.json` declares the dependency and
+  `conformance/vcpkg-configuration.json` pins its version, so every machine
+  builds the same zstd:
+
+  ```sh
+  cd conformance
+  vcpkg install --triplet x64-windows-static-md   # arm64-windows-static-md on ARM
+  cd ..
+  cargo clean -p conformance                      # once, so the build re-probes
+  ```
+
+  The `-static-md` triplet links zstd statically against the same C runtime
+  Rust uses, so no DLL is needed at test time. A classic-mode install under
+  `%VCPKG_ROOT%` with that triplet is found too.
 - The wasm tests (`cargo xtask wasm`) need `cargo install wasm-bindgen-cli
   --version 0.2.118` (paired with the pinned `wasm-bindgen-test 0.3.68`) and
   node; the QEMU harnesses (`cargo xtask qemu`) need `qemu-system-arm` plus

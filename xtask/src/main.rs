@@ -46,6 +46,33 @@ fn cmd_exists(cmd: &str, arg: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True if Visual Studio (or its Build Tools) with the C++ toolset is
+/// installed. The MSVC compiler is not on `PATH` outside a developer prompt
+/// (the `cc` crate finds it on its own), so ask `vswhere`, which every Visual
+/// Studio 2017+ installer places at a fixed location.
+fn msvc_installed() -> bool {
+    let Some(pf86) = std::env::var_os("ProgramFiles(x86)") else {
+        return false;
+    };
+    let vswhere = std::path::Path::new(&pf86)
+        .join("Microsoft Visual Studio")
+        .join("Installer")
+        .join("vswhere.exe");
+    Command::new(vswhere)
+        .args([
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ])
+        .output()
+        .map(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+        .unwrap_or(false)
+}
+
 /// Environment report: every capability the workspace's gates use, each with
 /// its remedy. Exit code fails only on the hard requirements, so `doctor` can
 /// gate scripts while still surfacing the optional tooling.
@@ -61,14 +88,33 @@ fn doctor() -> bool {
 
     eprintln!("\nrequired for `cargo xtask verify` / `bake-goldens` (C++ oracle):");
     ok &= doctor_line(
-        cmd_exists("c++", "--version") || cmd_exists("g++", "--version") || cmd_exists("clang++", "--version"),
+        cmd_exists("c++", "--version")
+            || cmd_exists("g++", "--version")
+            || cmd_exists("clang++", "--version")
+            || cfg!(windows) && msvc_installed(),
         true,
-        "C++17 compiler (c++/g++/clang++)",
-        "Debian/Ubuntu: apt install build-essential; Fedora: dnf install gcc-c++; macOS: xcode-select --install",
+        "C++17 compiler (c++/g++/clang++, or MSVC on Windows)",
+        "Debian/Ubuntu: apt install build-essential; Fedora: dnf install gcc-c++; \
+         macOS: xcode-select --install; Windows: Visual Studio (or its Build Tools) \
+         with the \"Desktop development with C++\" workload",
     );
     // Light-weight probe mirroring conformance/build.rs::find_zstd (which is
     // authoritative; it also prints a cargo warning when it comes up empty).
+    let vcpkg_zstd = cfg!(windows)
+        && [
+            Some(std::path::PathBuf::from("conformance/vcpkg_installed")),
+            std::env::var_os("VCPKG_ROOT").map(|r| std::path::PathBuf::from(r).join("installed")),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|root| {
+            ["x64", "arm64", "x86"].iter().any(|arch| {
+                root.join(format!("{arch}-windows-static-md/include/zstd.h"))
+                    .exists()
+            })
+        });
     let zstd = std::env::var("ZSTD_LIB_DIR").is_ok()
+        || vcpkg_zstd
         || cmd_exists("pkg-config", "--version")
             && Command::new("pkg-config")
                 .args(["--exists", "libzstd"])
@@ -87,7 +133,10 @@ fn doctor() -> bool {
         false,
         "system zstd dev files (oracle ground truth for zstd-supercompressed levels)",
         "Debian/Ubuntu: apt install libzstd-dev; Fedora: dnf install libzstd-devel; \
-         macOS: brew install zstd; or set ZSTD_INCLUDE_DIR + ZSTD_LIB_DIR",
+         macOS: brew install zstd; Windows: in conformance/, run \
+         `vcpkg install --triplet x64-windows-static-md` (vcpkg ships with Visual Studio; \
+         use arm64-windows-static-md on ARM), then `cargo clean -p conformance`; \
+         or set ZSTD_INCLUDE_DIR + ZSTD_LIB_DIR",
     );
 
     eprintln!("\nfull-corpus conformance (headline numbers; smoke corpus alone still gates):");

@@ -9,19 +9,40 @@
 //! Rust transcoder is the deterministic source of truth; the oracle is built to
 //! match it.
 
+/// The vcpkg triplet whose zstd the oracle links on Windows/MSVC: a static
+/// library built against the dynamic CRT (`/MD`), which is what Rust and the
+/// `cc` crate use by default. A static lib also means no `zstd.dll` has to be
+/// on `PATH` when the tests run. `None` for non-MSVC targets.
+fn vcpkg_triplet() -> Option<String> {
+    if std::env::var("CARGO_CFG_TARGET_ENV").ok()? != "msvc" {
+        return None;
+    }
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").ok()?.as_str() {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => return None,
+    };
+    Some(format!("{arch}-windows-static-md"))
+}
+
 /// Locate a system zstd (header dir + lib dir) so the oracle can be built with
 /// `BASISD_SUPPORT_KTX2_ZSTD=1` and produce ground truth for zstd-supercompressed
-/// levels. Honors `ZSTD_INCLUDE_DIR` / `ZSTD_LIB_DIR`, else asks `pkg-config`
-/// (which knows distro-specific layouts such as Debian/Ubuntu multiarch
-/// `lib/x86_64-linux-gnu`), else probes Homebrew and common system prefixes,
-/// including their `lib64` and multiarch subdirectories. Returns `None` if not
-/// found (the oracle then keeps zstd off and the harness counts zstd files as
-/// `zstd-no-oracle` skips; they stay gated by the committed goldens).
+/// levels. Honors `ZSTD_INCLUDE_DIR` / `ZSTD_LIB_DIR`; on Windows/MSVC then
+/// looks for a vcpkg install (this crate's `vcpkg.json` manifest, installed
+/// into `conformance/vcpkg_installed/`, or a classic-mode `$VCPKG_ROOT`); else
+/// asks `pkg-config` (which knows distro-specific layouts such as Debian/Ubuntu
+/// multiarch `lib/x86_64-linux-gnu`), else probes Homebrew and common system
+/// prefixes, including their `lib64` and multiarch subdirectories. Returns
+/// `None` if not found (the oracle then keeps zstd off and the harness counts
+/// zstd files as `zstd-no-oracle` skips; they stay gated by the committed
+/// goldens).
 fn find_zstd() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     use std::path::PathBuf;
     let has_header = |dir: &PathBuf| dir.join("zstd.h").exists();
     let has_lib = |dir: &PathBuf| {
-        ["libzstd.a", "libzstd.dylib", "libzstd.so"]
+        // `zstd.lib` is the MSVC name (vcpkg); the rest are Unix names.
+        ["libzstd.a", "libzstd.dylib", "libzstd.so", "zstd.lib"]
             .iter()
             .any(|name| dir.join(name).exists())
     };
@@ -31,6 +52,25 @@ fn find_zstd() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         std::env::var("ZSTD_LIB_DIR"),
     ) {
         return Some((PathBuf::from(inc), PathBuf::from(lib)));
+    }
+
+    // Windows/MSVC: vcpkg, manifest mode first (`vcpkg install` run in this
+    // crate's directory), then a classic-mode install under `$VCPKG_ROOT`.
+    if let Some(triplet) = vcpkg_triplet() {
+        let mut roots = Vec::new();
+        if let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") {
+            roots.push(PathBuf::from(dir).join("vcpkg_installed"));
+        }
+        if let Ok(dir) = std::env::var("VCPKG_ROOT") {
+            roots.push(PathBuf::from(dir).join("installed"));
+        }
+        for root in roots {
+            let prefix = root.join(&triplet);
+            let (inc, lib) = (prefix.join("include"), prefix.join("lib"));
+            if has_header(&inc) && has_lib(&lib) {
+                return Some((inc, lib));
+            }
+        }
     }
 
     // pkg-config reports the actual install layout, so try it first.
@@ -85,12 +125,14 @@ fn main() {
         // Not fatal (zstd corpus files then stay gated by the committed
         // goldens), but say so loudly: a silently zstd-less oracle hides a
         // coverage gap. Install the zstd dev package (Debian/Ubuntu:
-        // libzstd-dev, Fedora: libzstd-devel, macOS: brew install zstd) or set
-        // ZSTD_INCLUDE_DIR / ZSTD_LIB_DIR.
+        // libzstd-dev, Fedora: libzstd-devel, macOS: brew install zstd,
+        // Windows: `vcpkg install --triplet x64-windows-static-md` in
+        // conformance/) or set ZSTD_INCLUDE_DIR / ZSTD_LIB_DIR.
         println!(
             "cargo:warning=conformance oracle built WITHOUT zstd \
              (no system libzstd found): zstd-supercompressed corpus files will \
-             be skipped as `zstd-no-oracle` instead of oracle-gated"
+             be skipped as `zstd-no-oracle` instead of oracle-gated \
+             (run `cargo xtask doctor` for the install command)"
         );
     }
 
@@ -148,6 +190,18 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/zstd/zstd.h");
     println!("cargo:rerun-if-env-changed=ZSTD_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=ZSTD_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=VCPKG_ROOT");
+    // Re-probe when the vcpkg manifest install changes. Watched only when it
+    // exists: Cargo treats a missing watched path as always stale and would
+    // rebuild the oracle on every build. (After a first `vcpkg install`, run
+    // `cargo clean -p conformance` once so the probe runs again.)
+    if vcpkg_triplet().is_some() {
+        let dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default())
+            .join("vcpkg_installed");
+        if dir.is_dir() {
+            println!("cargo:rerun-if-changed=vcpkg_installed");
+        }
+    }
     println!("cargo:rerun-if-changed=csrc/basisu_transcoder/basisu_transcoder.cpp");
     println!("cargo:rerun-if-changed=csrc/basisu_transcoder/basisu_transcoder.h");
 }
